@@ -1,6 +1,6 @@
 module ff_fifo_pow2_depth
 # (
-    parameter width = 0, depth = 0
+    parameter width = 8, depth = 8
 )
 (
     input                clk,

@@ -5,7 +5,7 @@ do
     echo $d
     cd $d
 
-    ./run_linux_mac.sh
+    ./run_linux_mac.sh "$@"
 
     cd ..
 done

@@ -8,7 +8,7 @@
 - Четвёртое в папке `08_04_convert_first_to_last_with_flow_control`
 - Пятое в папке `08_05_gearbox_1_to_2_fc`
 - Шестое в папке `08_06_gearbox_2_to_1_fc`
-- Седьмое в папке `08_07_1_a_plus_b_using_double_buffers` или `08_07_2_a_plus_b_using_fifos` или `08_07_a_plus_b_using_fifos_and_double_buffer`
+- Седьмое в папке `08_07_1_a_plus_b_using_double_buffers` или `08_07_2_a_plus_b_using_fifos` или `08_07_3_a_plus_b_using_fifos_and_double_buffer`
 
 Во всех упражнениях есть секция `Task` с описанием задания на английском языке и местом, где необходимо описать ваше решение.
 

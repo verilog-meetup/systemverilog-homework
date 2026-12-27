@@ -1,5 +1,7 @@
 #!/bin/sh
 
+set -eu
+
 #-----------------------------------------------------------------------------
 
 if [ "$OSTYPE" = "cygwin" ] ||
@@ -18,6 +20,7 @@ fi
 
 waveform_viewer="gtkwave"
 # waveform_viewer="surfer"
+synth_type="generic"
 
 #-----------------------------------------------------------------------------
 # Utility functions
@@ -133,11 +136,30 @@ run_verilator()
 
 run_yosys()
 {
-    extra_args=$1
+    top_module=$1
+    files=$2
+    task_specific_deps=$3
+    synth_asic_dir=$(find_path "../synth_asic")
 
-    # $extra_args has to be unquoted here, otherwise it would pass as a single argument
-    # shellcheck disable=SC2086
-    yosys -p "read_verilog -sv $extra_args; synth -flatten; tee -a synth_results.txt stat" >> synth_log.txt 2>&1
+    if [ "$synth_type" = "asic" ] || [ "$synth_type" = "asic_sta" ]
+    then
+        synth_cmd="tcl ${synth_asic_dir}/synth.tcl"
+    else
+        synth_cmd="synth -flatten; tee -a synth_results.txt stat"
+    fi
+
+    if ! yosys -p "read_slang --single-unit $task_specific_deps --top $top_module $files; $synth_cmd"
+    then
+        printf "Synthesis error\n"
+        exit 1
+    fi
+
+    if [ "$synth_type" = "asic_sta" ]
+    then
+
+         printf "\nSTA report:\n\n" >> synth_results.txt 2>&1
+        RTL_TOP=$top_module sta -no_splash "${synth_asic_dir}/sta.tcl" | tee -a synth_results.txt
+    fi
 }
 
 #-----------------------------------------------------------------------------
@@ -190,11 +212,42 @@ check_yosys_executable()
 {
     if ! command -v yosys > /dev/null 2>&1
     then
-        printf "%s/n"                                        \
+        printf "%s\n"                                        \
                "ERROR: Yosys is not in the path"             \
                "or cannot be run."                           \
                "See README.md file in the package directory" \
-               "for the instructions how to install Yosys." \
+               "for the instructions how to install Yosys."  \
+               "Press enter"
+
+        read -r enter
+        exit 1
+    fi
+
+    if ! yosys -p "slang_version" > /dev/null 2>&1
+    then
+        printf "%s\n"                                                 \
+               "ERROR: Yosys version is too old, read_slang command"  \
+               "is not supported. Please update Yosys to support new" \
+               "slang frontend. Either download with OSS-CAD-SUITE"   \
+               "distribution or build from source"                    \
+               "Press enter"
+
+        read -r enter
+        exit 1
+    fi
+}
+
+#-----------------------------------------------------------------------------
+
+check_opensta_executable()
+{
+    if ! command -v sta > /dev/null 2>&1
+    then
+        printf "%s\n"                                         \
+               "ERROR: OpenSTA is not in the path"            \
+               "or cannot be run."                            \
+               "See README.md file in the package directory"  \
+               "for the instructions how to install OpenSTA." \
                "Press enter"
 
         read -r enter
@@ -273,6 +326,11 @@ simulate_rtl()
 {
     check_iverilog_executable
 
+    if [ -f program.s ]
+    then
+        run_assembly
+    fi
+
     rm -f sim.out
     rm -f dump.vcd
     rm -f log.txt
@@ -342,6 +400,9 @@ simulate_rtl()
     sed -i -e '/sorry: constant selects/d' log.txt
     # Don't print $finish calls to make log cleaner
     sed -i -e '/finish called/d' log.txt
+
+    grep -e PASS -e FAIL -e ERROR -e Error -e error -e Timeout -e ++ log.txt \
+        | sed -e 's/PASS/\x1b[0;32m&\x1b[0m/g' -e 's/FAIL/\x1b[0;31m&\x1b[0m/g'
 }
 
 #-----------------------------------------------------------------------------
@@ -432,66 +493,126 @@ lint_code()
 
 #-----------------------------------------------------------------------------
 
+find_tops_and_synth()
+{
+    test_dir=$1
+    task_specific_deps="$2"
+
+    if [ -z "$test_dir" ]
+    then
+        homework_num=$(basename "$PWD" | cut -d_ -f1-1)
+    else
+        homework_num=$(echo "$test_dir" | cut -d_ -f1-1)
+    fi
+
+    # We need expanded list
+    # shellcheck disable=SC2086
+    set -- ${test_dir}[0-9][0-9]_[0-9][0-9]*.sv
+    # All files in a task dir that might be needed for synthesis
+    test_dir_files="$*"
+
+    # shellcheck disable=SC2086
+    set -- ${test_dir}${homework_num}_[0-9][0-9]*.sv
+    # Only files from this homework for top module extraction
+    test_dir_task_files="$*"
+
+    for task_file in $test_dir_task_files; do
+        [ -e "$task_file" ] || continue
+        synth_tops=$(sed -nE 's/^[[:space:]]*module ([^ (]+).*/\1/p' "$task_file")
+
+        # Some exercises are in 1 file with multiple modules (examples + task)
+        # Synthesize each module as top
+        printf '%s\n' "$synth_tops" | while IFS= read -r top; do
+            run_yosys "$top" "$test_dir_files" "$task_specific_deps"
+        done
+    done
+}
+
+#-----------------------------------------------------------------------------
+
+print_task_header()
+{
+    dir=$1
+    { printf "==================================================================\n"
+      printf "%s\n" "${dir%/}"
+      printf "==================================================================\n"
+    } >> synth_results.txt 2>&1
+}
+
+#-----------------------------------------------------------------------------
+
 synthesize()
 {
     check_yosys_executable
 
+    if [ "$synth_type" = "asic_sta" ]
+    then
+        check_opensta_executable
+    fi
+
     rm -f synth_results.txt
-    rm -f synth_log.txt
 
-    extra_args=""
+    common_path=$(find_path "../common")
+    choice=0
 
-    if [ -f tb.sv ]
+    # Regular exercise
+    if [ -f testbench.sv ]
     then
-        # Testbench is in the same directory with the script (HW 05)
-        printf "Synthesis is not implemented yet for this exercise\n"
-        exit 1
-    elif [ -d "testbenches" ]
+        find_tops_and_synth "" ""
+    # isqrt exercise
+    elif [ -d testbenches ]
     then
-        # It is isqrt exercise
-        printf "Synthesis is not implemented yet for this exercise\n"
-        exit 1
+        isqrt_files="$common_path/isqrt/*.sv *.sv"
+        find_tops_and_synth "" "$isqrt_files"
+    # CPU exercise
+    elif [ -f sr_cpu.sv ]
+    then
+        run_yosys "sr_cpu" "*.sv" ""
     else
         # Enter each directory in homework
         for d in */
         do
-            extra_args=""
+            print_task_header "$d"
 
-
+            # isqrt exercise
             if [ -d "$d"testbenches ]
             then
-                # It is isqrt exercise
-                printf "Synthesis is not implemented yet for this exercise\n"
-                exit 1
+                isqrt_files="$common_path/isqrt/*.sv $d*.sv"
+                find_tops_and_synth "$d" "$isqrt_files"
+            # Wally FPU exercise
             elif [ -f "$d"testbench.sv ] && grep -q "realtobits" "$d"testbench.sv;
             then
-                # It is an exercise with Wally CPU blocks
-                printf "Synthesis is not implemented yet for this exercise\n"
-                exit 1
+
+                if ! prompt_to_clone_if_repo_not_found "$common_path"
+                then
+                    continue
+                fi
+
+                solution_files=""
+                # Source solution dir in private repo
+                if [ -d "$d"solution_submodules ]
+                then
+                    solution_files="${d}solution_submodules/*.sv"
+                fi
+
+                import_path=$(find_path "../import/preprocessed/cvw")
+
+                wally_files="-I$import_path $import_path/config.vh $import_path/*.sv $common_path/wally_fpu/*.sv"
+
+                find_tops_and_synth "$d" "$wally_files $solution_files"
+            # Cache exercise
+            elif [ -f "$d"dm_cache_fsm.sv ]
+            then
+                run_yosys "dm_cache_fsm" "${d}dm_*.sv" "${d}*_pkg.sv \
+                           --blackboxed-module dm_cache_tag --blackboxed-module dm_cache_data"
+            # Regular exercise
             else
-                # It is a regular exercise with a testbench in each dir
-                for file in "$d"*.sv
-                do
-                    if [ "$(basename "$file")" != "testbench.sv" ]
-                    then
-                        extra_args="$extra_args $file"
-                    fi
-                done
+                find_tops_and_synth "$d" ""
             fi
-            # Run Yosys with specific arguments
-            {
-                printf "==============================================================\n"
-                printf "Task: %s\n" "$d"
-                printf "=============================================================="
-            } >> synth_results.txt
-            run_yosys "$extra_args"
         done
     fi
 
-    sed -i -e '/excluding submodules/d' synth_results.txt
-    sed -i -e '/|/d' synth_results.txt
-    sed -i -e '/Printing statistics/d' synth_results.txt
-    sed -i -e '/scopeinfo/d' synth_results.txt
+    sed -i "/Printing statistics./d" synth_results.txt
 }
 #-----------------------------------------------------------------------------
 
@@ -574,13 +695,7 @@ open_waveform()
 # Main logic
 #-----------------------------------------------------------------------------
 
-if [ -f program.s ] ; then
-    run_assembly
-fi
-
-simulate_rtl
-
-while getopts ":lws-:" opt
+while getopts ":lwsSt-:" opt
 do
     case $opt in
         -)
@@ -588,8 +703,15 @@ do
                 lint)
                     lint_code;;
                 wave)
+                    simulate_rtl
                     open_waveform;;
-                synth)
+                synth_generic)
+                    synthesize;;
+                synth_asic)
+                    synth_type="asic"
+                    synthesize;;
+                synth_asic_sta)
+                    synth_type="asic_sta"
                     synthesize;;
                 *)
                     printf "ERROR: Unknown option\n"
@@ -600,8 +722,15 @@ do
         l)
             lint_code;;
         w)
+            simulate_rtl
             open_waveform;;
         s)
+            synthesize;;
+        S)
+            synth_type="asic"
+            synthesize;;
+        t)
+            synth_type="asic_sta"
             synthesize;;
         ?)
             printf "ERROR: Unknown option\n"
@@ -612,5 +741,8 @@ do
     esac
 done
 
-grep -e PASS -e FAIL -e ERROR -e Error -e error -e Timeout -e ++ log.txt \
-    | sed -e 's/PASS/\x1b[0;32m&\x1b[0m/g' -e 's/FAIL/\x1b[0;31m&\x1b[0m/g'
+# If no options were passed - run sim by default
+if [ $OPTIND -eq 1 ]
+then
+    simulate_rtl
+fi
